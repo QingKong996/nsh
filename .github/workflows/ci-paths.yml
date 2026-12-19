@@ -35,7 +35,61 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: beaa49c5d5ba7083cf5f3df65e25a77b850f29b1
       - name: Check the workflows' paths
         run: |
           python3 -c "import yaml" 2>/dev/null || pip install pyyaml
           python3 .github/ci/paths.py
+
+  catalyst:
+    name: Catalyst Clippy
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: beaa49c5d5ba7083cf5f3df65e25a77b850f29b1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-macabi
+          components: clippy
+      - uses: ./.github/actions/cargo
+        with:
+          cache: catalyst
+      - name: Catalyst Clippy
+        run: >
+          cargo clippy --locked --target aarch64-apple-ios-macabi
+          -p nsh-platform-ios -p nsh-ios-host -p nsh-ios-app -p nsh-extra
+          --features nsh-platform-ios/embed,nsh-platform-ios/dev,nsh-extra/camera,nsh-extra/photos,nsh-extra/location,nsh-extra/push,nsh-extra/share,nsh-extra/speech
+          -- -D warnings
+
+  workspace:
+    name: Workspace checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: beaa49c5d5ba7083cf5f3df65e25a77b850f29b1
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev xvfb xauth at-spi2-core python3 libxtst6 gstreamer1.0-plugins-base gstreamer1.0-plugins-good fonts-noto-color-emoji libasound2-dev libgstreamer-plugins-base1.0-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: ./.github/actions/cargo
+        with:
+          cache: workspace
+      - name: Workspace Clippy
+        run: cargo clippy --workspace --all-targets
+      - name: Workspace tests
+        if: ${{ !cancelled() }}
+        run: dbus-run-session -- xvfb-run -a cargo test --workspace
