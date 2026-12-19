@@ -1,0 +1,68 @@
+name: Windows paired emoji benchmarks
+on:
+  push:
+    branches: [codex/bench-6825-b791b9e]
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: stable
+  LIBCLANG_PATH: C:\Program Files\LLVM\bin
+  RUST_MIN_STACK: "268435456"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  BASE_SHA: 122aa346ea7808fde703a1e21b66a112ada107b3
+  PR_SHA: b791b9eb6bcf45d3416c5fb38575220f9b10753e
+
+jobs:
+  compare:
+    name: Counter and DirectWrite on one Windows runner
+    runs-on: windows-latest
+    timeout-minutes: 100
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/cargo
+        with:
+          cache: windows
+      - name: Check inputs and Windows fonts
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $compiler = rustup which rustc
+          if ($LASTEXITCODE) { throw 'No rustc' }
+          "RUSTC=$compiler" >> $env:GITHUB_ENV
+          rustc -Vv
+          cargo -V
+          if ((git rev-parse "$env:PR_SHA^") -ne $env:BASE_SHA) { throw 'Unexpected baseline' }
+          git diff --stat $env:BASE_SHA $env:PR_SHA
+          $changed = @(git diff --name-only $env:BASE_SHA $env:PR_SHA)
+          if ($changed.Count -ne 3) { throw 'Expected exactly three changed files' }
+          New-Item -Type Directory -Path results | Out-Null
+          "Runner $env:COMPUTERNAME, image $env:ImageOS $env:ImageVersion, base $env:BASE_SHA, PR $env:PR_SHA" | Tee-Object -FilePath results/host.txt
+          Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors | Out-String | Tee-Object -FilePath results/host.txt -Append
+          Get-Item C:\Windows\Fonts\seguiemj.ttf,C:\Windows\Fonts\seguisym.ttf | Get-FileHash | Format-List | Out-String | Tee-Object -FilePath results/host.txt -Append
+          Get-Content results/host.txt >> $env:GITHUB_STEP_SUMMARY
+      - name: Build baseline and PR counter executables
+        run: ./.github/bench6825/build.ps1 counter
+      - name: Alternate counter traces in 40 pairs
+        run: ./.github/bench6825/run.ps1 counter
+      - name: Build baseline and PR native Windows executables
+        run: ./.github/bench6825/build.ps1 native
+      - name: Alternate DirectWrite Text and Canvas in 20 pairs
+        run: ./.github/bench6825/run.ps1 native
+      - name: Save raw paired samples and medians
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-paired-samples
+          path: results/
+          retention-days: 14
