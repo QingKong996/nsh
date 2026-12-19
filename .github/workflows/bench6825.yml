@@ -1,0 +1,65 @@
+name: Windows emoji font cache benchmarks
+on:
+  push:
+    branches: [codex/bench-6825-9773a3b]
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: stable
+  LIBCLANG_PATH: C:\Program Files\LLVM\bin
+  RUST_MIN_STACK: "268435456"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  BASE_SHA: 122aa346ea7808fde703a1e21b66a112ada107b3
+  UNCACHED_SHA: 27395446ea3a6b83c5699b425904ef117fa7b9cf
+  CACHED_SHA: 9773a3bec50dc04c450878191c22e8974462e9ba
+
+jobs:
+  compare:
+    name: DirectWrite on one Windows runner
+    runs-on: windows-latest
+    timeout-minutes: 100
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/cargo
+        with:
+          cache: windows
+      - name: Check inputs and Windows fonts
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $compiler = rustup which rustc
+          if ($LASTEXITCODE) { throw 'No rustc' }
+          "RUSTC=$compiler" >> $env:GITHUB_ENV
+          rustc -Vv
+          cargo -V
+          if ((git rev-parse "$env:CACHED_SHA^") -ne (git rev-parse "$env:UNCACHED_SHA^")) { throw 'Expected sibling commits' }
+          if ((git rev-parse "$env:CACHED_SHA^^") -ne $env:BASE_SHA) { throw 'Unexpected baseline' }
+          git diff --stat $env:BASE_SHA $env:CACHED_SHA
+          git diff --stat $env:UNCACHED_SHA $env:CACHED_SHA
+          New-Item -Type Directory -Path results | Out-Null
+          "Runner $env:COMPUTERNAME, image $env:ImageOS $env:ImageVersion, base $env:BASE_SHA, uncached $env:UNCACHED_SHA, cached $env:CACHED_SHA" | Tee-Object -FilePath results/host.txt
+          Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors | Out-String | Tee-Object -FilePath results/host.txt -Append
+          Get-Item C:\Windows\Fonts\seguiemj.ttf,C:\Windows\Fonts\seguisym.ttf | Get-FileHash | Format-List | Out-String | Tee-Object -FilePath results/host.txt -Append
+          Get-Content results/host.txt >> $env:GITHUB_STEP_SUMMARY
+      - name: Build three release binaries from the original sources
+        run: ./.github/bench6825/build.ps1
+      - name: Check output and rotate all six orders over 30 rounds
+        run: ./.github/bench6825/run.ps1
+      - name: Save layout metrics, samples and medians
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-cache-samples
+          path: results/
+          retention-days: 14
