@@ -617,12 +617,10 @@ impl PresentationFonts {
 
     fn select_symbol(
         &mut self,
-        cluster: &[u16],
+        cp: u32,
+        keycap: bool,
         mut has_text: impl FnMut(u32) -> bool,
     ) -> Option<(HSTRING, bool)> {
-        let (_, base) = decode_next_scalar(cluster, 0)?;
-        let cp = u32::from(base);
-        let keycap = cluster.last() == Some(&COMBINING_KEYCAP);
         let mark = u32::from(COMBINING_KEYCAP);
         if has_text(cp) && (!keycap || has_text(mark)) {
             return None;
@@ -723,15 +721,22 @@ impl PresentationStack {
     }
 
     fn select(&self, fonts: &mut PresentationFonts, cluster: &[u16]) -> Option<(HSTRING, bool)> {
-        if cluster_has_vs15(cluster, 0) {
-            return fonts.select_symbol(cluster, |cp| {
+        let (end, base) = decode_next_scalar(cluster, 0)?;
+        let cp = u32::from(base);
+        if cluster.get(end) == Some(&VS_TEXT) {
+            let keycap = cluster.last() == Some(&COMBINING_KEYCAP);
+            return fonts.select_symbol(cp, keycap, |cp| {
                 self.0
                     .iter()
                     .find(|family| font_has_char(&family.font, cp))
                     .is_some_and(|family| !family.color)
             });
         }
-        Some(match self.0.iter().find(|family| family.color) {
+        let family = self
+            .0
+            .iter()
+            .find(|family| family.color && font_has_char(&family.font, cp));
+        Some(match family {
             Some(family) => (family.name.clone(), family.custom),
             None => (fonts.emoji_family.clone(), false),
         })
@@ -7633,6 +7638,32 @@ mod tests {
         assert_eq!(
             stack.select(&mut fonts, &cluster),
             Some((HSTRING::from("Second"), false))
+        );
+    }
+
+    #[test]
+    fn emoji_skips_color_families_missing_the_base_character() {
+        let mut fonts = PresentationFonts::new(&crate::gfx::dwrite()).unwrap();
+        let mut stack = PresentationStack::new(&fonts.system, None, "Arial", None, 400, false);
+        let cluster: Vec<_> = "👩‍💻".encode_utf16().collect();
+
+        // Use Arial's coverage to simulate a color font with a limited character set.
+        assert!(!font_has_char(&stack.0[0].font, u32::from('👩')));
+        stack.0[0].color = true;
+        assert_eq!(
+            stack.select(&mut fonts, &cluster),
+            Some((HSTRING::from("Segoe UI Emoji"), false))
+        );
+
+        stack.0.push(PresentationFamily {
+            name: HSTRING::from("Custom Emoji"),
+            custom: true,
+            font: find_matching_font(&fonts.system, "Segoe UI Emoji", 400, false).unwrap(),
+            color: true,
+        });
+        assert_eq!(
+            stack.select(&mut fonts, &cluster),
+            Some((HSTRING::from("Custom Emoji"), true))
         );
     }
 
