@@ -25,7 +25,8 @@ jobs:
       - name: Build paired release hosts
         shell: pwsh
         run: |
-          if ((git rev-parse 'HEAD^') -ne $env:BASE_SHA) { throw 'Wrong parent' }
+          git merge-base --is-ancestor $env:BASE_SHA HEAD
+          if ($LASTEXITCODE) { throw 'Unexpected baseline' }
           $files = git diff --name-only $env:BASE_SHA HEAD
           if ($files | Where-Object { $_ -notmatch '^\.github/(graph/|workflows/bench6825.yml$)' }) { throw 'Unexpected source changes' }
           New-Item -ItemType Directory results
