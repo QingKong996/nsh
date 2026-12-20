@@ -19,15 +19,15 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 2
+          fetch-depth: 10
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Build paired release hosts
         shell: pwsh
         run: |
           if ((git rev-parse 'HEAD^') -ne $env:BASE_SHA) { throw 'Wrong parent' }
-          $files = git diff --name-only 'HEAD^' HEAD
-          if ($files | Where-Object { $_ -notmatch '^\.github/(graph/|workflows/graph.yml$)' }) { throw 'Unexpected source changes' }
+          $files = git diff --name-only $env:BASE_SHA HEAD
+          if ($files | Where-Object { $_ -notmatch '^\.github/(graph/|workflows/bench6825.yml$)' }) { throw 'Unexpected source changes' }
           New-Item -ItemType Directory results
           rustc -Vv
           Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors
@@ -60,3 +60,4 @@ jobs:
             results/*.log
             results/*.csv
             results/*.stats
+
