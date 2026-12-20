@@ -1,0 +1,228 @@
+diff --git a/crates/nsh-core/src/core/components.rs b/crates/nsh-core/src/core/components.rs
+index 466b8f0f4..e58d0afaf 100644
+--- a/crates/nsh-core/src/core/components.rs
++++ b/crates/nsh-core/src/core/components.rs
+@@ -2029,6 +2029,12 @@ impl Components {
+ }
+ 
+ impl<M: TextEngine> Core<M> {
++    /// Returns spare Rust component graph storage during the engine's idle collection.
++    #[doc(hidden)]
++    pub fn __compact_component_graph(&mut self) {
++        self.components.runtime.compact();
++    }
++
+     /// The components this core can render (from `nsh-base` and the
+     /// like), and the design tokens their sets bring
+     /// ([`Registry::tokens_from`]); set before the first op. Runs the
+diff --git a/crates/nsh-core/src/element/reactive.rs b/crates/nsh-core/src/element/reactive.rs
+index ccb28c169..8186ebb05 100644
+--- a/crates/nsh-core/src/element/reactive.rs
++++ b/crates/nsh-core/src/element/reactive.rs
+@@ -371,6 +371,11 @@ impl Runtime {
+         }
+     }
+ 
++    pub(crate) fn compact(&self) {
++        let _entered = self.enter();
++        graph().compact();
++    }
++
+     /// The graph's slots in use.
+     #[cfg(test)]
+     pub(crate) fn slots_in_use(&self) -> usize {
+diff --git a/crates/nsh-core/src/element/reactive/tests.rs b/crates/nsh-core/src/element/reactive/tests.rs
+index dd043f079..d371a0efe 100644
+--- a/crates/nsh-core/src/element/reactive/tests.rs
++++ b/crates/nsh-core/src/element/reactive/tests.rs
+@@ -1029,6 +1029,33 @@ fn a_flush_in_a_handler_batch_runs_its_effects_so_far() {
+     );
+ }
+ 
++#[test]
++fn compacting_a_closed_view_preserves_live_signals_and_retired_handles() {
++    let runtime = Runtime::default();
++    let _entered = runtime.enter();
++    let (page, count) = create_root(|| signal(1));
++    let live = graph().slots();
++    let (view, retired) = create_root(|| {
++        let first = signal(2);
++        for _ in 0..2048 {
++            let _ = signal(0);
++        }
++        first
++    });
++    view.dispose();
++    assert!(graph().slots().1 > live.1 + 2048);
++
++    runtime.compact();
++    assert_eq!(graph().slots(), live);
++    let (next, replacement) = create_root(|| signal(3));
++    assert_eq!(retired.try_get(), None);
++    assert_eq!(replacement.get(), 3);
++    count.set(4);
++    assert_eq!(count.get(), 4);
++    next.dispose();
++    page.dispose();
++}
++
+ #[test]
+ fn owner_parent_after_compact_returns_none_without_panicking() {
+     let runtime = Runtime::default();
+diff --git a/crates/nsh-engine/src/lib.rs b/crates/nsh-engine/src/lib.rs
+index 278808f9d..03ebdaa10 100644
+--- a/crates/nsh-engine/src/lib.rs
++++ b/crates/nsh-engine/src/lib.rs
+@@ -152,6 +152,9 @@ const IDLE_GC_QUIET: Duration = Duration::from_millis(300);
+ /// The longest time between idle collections, quiet or not.
+ const IDLE_GC_LONGEST: Duration = Duration::from_secs(5);
+ 
++/// Keep component slots warm across quick navigation and repeated opens.
++const COMPONENT_COMPACT_DELAY: Duration = Duration::from_secs(5);
++
+ /// The longest time between idle collections while display frames come
+ /// one after another (an animation, a frame callback every frame): a
+ /// collection there costs frames, one per [frame budget] it takes, so it
+@@ -3537,6 +3540,7 @@ impl<M: TextEngine + 'static> Driver<M> {
+             perf_commit: perf::CommitTiming::default(),
+             perf_work: nsh_core::WorkCounts::default(),
+             nodes_changed_since_gc: false,
++            compact_components_at: None,
+             hot: Vec::new(),
+             scroll_events: FxHashMap::default(),
+             touch_move: None,
+@@ -3744,10 +3748,15 @@ impl<M: TextEngine + 'static> Driver<M> {
+                 .flatten()
+                 .min()
+         };
+-        [due, gc_deadline, self.state.perf_stats_at]
+-            .into_iter()
+-            .flatten()
+-            .min()
++        [
++            due,
++            gc_deadline,
++            self.component_deadline(),
++            self.state.perf_stats_at,
++        ]
++        .into_iter()
++        .flatten()
++        .min()
+     }
+ 
+     /// Reads the performance monitor for `perfStats()` when a reading is
+@@ -4273,9 +4282,29 @@ impl<M: TextEngine + 'static> Driver<M> {
+         self.last_gc.elapsed() >= self.gc_longest()
+     }
+ 
+-    /// Collects cycles when the engine has been idle long enough after
+-    /// nodes were made or detached, so released nodes free their views.
++    fn component_deadline(&self) -> Option<Instant> {
++        let at = self.state.compact_components_at?;
++        // Background timers need not keep spare slots alive. Give display
++        // frames a chance to stop before releasing the buffers.
++        Some(match self.last_display_frame {
++            Some(frame) => at.max(frame + ANIMATING_GAP),
++            None => at,
++        })
++    }
++
+     fn collect_if_idle(&mut self) {
++        self.collect_script_if_idle();
++        // JS finalizers queue releases that the collection commit applies.
++        if self
++            .component_deadline()
++            .is_some_and(|at| Instant::now() >= at)
++        {
++            self.state.core.__compact_component_graph();
++            self.state.compact_components_at = None;
++        }
++    }
++
++    fn collect_script_if_idle(&mut self) {
+         let Some(script) = &self.script else {
+             return;
+         };
+@@ -4487,10 +4516,10 @@ struct State<M: TextEngine> {
+     /// The core's work counts as the wake-up being measured began
+     /// (`CommitTiming::work` is the work since).
+     perf_work: nsh_core::WorkCounts,
+-    /// Whether a commit since the last idle collection made or detached
+-    /// nodes ([`changes_nodes`]): only then can JS hold node cycles that
+-    /// wait for the collector to free their views.
++    /// JS made or detached nodes ([`changes_nodes`]) that may hold cycles.
+     nodes_changed_since_gc: bool,
++    /// When spare Rust component slots can be reclaimed after the tree shrank.
++    compact_components_at: Option<Instant>,
+     /// The embedding app's channel: its URL handler sees the app's URLs
+     /// first.
+     host: HostChannel,
+@@ -5312,6 +5341,7 @@ impl<M: TextEngine> State<M> {
+     }
+ 
+     fn commit(&mut self, script: Option<&Script>) -> Option<MountBatch> {
++        let nodes_before = self.core.node_count();
+         // Timed for the performance monitor and the trace only. The paced
+         // binds below keep their own clock: it bounds them.
+         let start = (self.perf.is_some() || self.trace).then(Instant::now);
+@@ -5495,6 +5525,9 @@ impl<M: TextEngine> State<M> {
+         {
+             keep_last_sets(&mut batch.items, &mut self.sets_seen);
+         }
++        if self.core.node_count() < nodes_before {
++            self.compact_components_at = Some(Instant::now() + COMPONENT_COMPACT_DELAY);
++        }
+         note_text_kept(self, nsh_core::time::now());
+         let mut phases = self.core.take_commit_phases();
+         phases.apply = apply;
+@@ -8002,6 +8035,50 @@ mount(App);
+         }
+     }
+ 
++    #[test]
++    fn closing_a_rust_view_schedules_one_idle_collection() {
++        use nsh_core::prelude::*;
++
++        #[component]
++        fn Page() -> impl IntoElement {
++            let shown = signal(true);
++            view()
++                .on_press(move |_: &()| shown.set(false))
++                .child(when(shown, || text("details")))
++        }
++
++        let seen = Arc::new(Seen::default());
++        let mut engine = LocalEngine::start(
++            EngineConfig::new(App::Rust(Root::of::<Page>())),
++            ApproxTextEngine,
++            FrameSink(seen.clone()),
++        )
++        .unwrap();
++        let mut button = None;
++        receive(&seen, &mut FxHashMap::default(), &mut button);
++        assert!(engine.driver.component_deadline().is_none());
++        engine.control().dispatch_event(
++            button.expect("page listens for presses"),
++            EventKind::Press,
++            EventPayload::None,
++        );
++        engine.pump();
++        let first = engine.driver.component_deadline().unwrap();
++        assert!(engine.driver.deadline().is_some_and(|at| at <= first));
++        engine.control().flush(|_| {});
++        engine.pump();
++        assert_eq!(engine.driver.component_deadline(), Some(first));
++
++        let driver = &mut engine.driver;
++        let frame = Instant::now();
++        driver.state.compact_components_at = Some(frame);
++        driver.last_display_frame = Some(frame);
++        assert_eq!(driver.component_deadline(), Some(frame + ANIMATING_GAP));
++        driver.last_display_frame = Some(frame - ANIMATING_GAP);
++        driver.collect_if_idle();
++        assert!(driver.component_deadline().is_none());
++    }
++
+     /// Initial mount of a Rust virtual `list(...).key_at(...)` with nested
+     /// row views settles its overscan on Frame 1 without requesting extra
+     /// post-first-present frames.

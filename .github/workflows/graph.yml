@@ -1,0 +1,62 @@
+name: Windows component graph comparison
+on:
+  push:
+    branches: [codex/bench-graph-a85760b]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 100
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      RUST_MIN_STACK: "268435456"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      BASE_SHA: a85760bb07f3b69f54bd1c958979c866b165d03a
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build paired release hosts
+        shell: pwsh
+        run: |
+          if ((git rev-parse 'HEAD^') -ne $env:BASE_SHA) { throw 'Wrong parent' }
+          $files = git diff --name-only 'HEAD^' HEAD
+          if ($files | Where-Object { $_ -notmatch '^\.github/(graph/|workflows/graph.yml$)' }) { throw 'Unexpected source changes' }
+          New-Item -ItemType Directory results
+          rustc -Vv
+          Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors
+          git apply --check .github/graph/final.patch
+          if ($LASTEXITCODE) { throw 'Patch mismatch' }
+          foreach ($version in 'base','final') {
+            if ($version -eq 'final') {
+              git apply .github/graph/final.patch
+              if ($LASTEXITCODE) { throw 'Patch failed' }
+            }
+            ./.github/graph/probe.ps1
+            cargo build --release --locked -p nsh-windows-host -p nsh-cli
+            if ($LASTEXITCODE) { throw 'Build failed' }
+            New-Item -ItemType Directory "results/$version/windows"
+            Copy-Item target/release/nsh-windows-host.exe "results/$version/windows/"
+            if ($version -eq 'base') {
+              Copy-Item target/release/nsh.exe results/nsh.exe
+              git restore --worktree -- crates/nsh-core/src crates/nsh-engine/src
+              if ($LASTEXITCODE) { throw 'Reset of runner sources failed' }
+            }
+          }
+      - name: Alternate baseline and candidate
+        shell: pwsh
+        run: ./.github/graph/compare.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: graph-samples
+          path: |
+            results/*.log
+            results/*.csv
+            results/*.stats
