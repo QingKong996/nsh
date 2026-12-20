@@ -25,14 +25,14 @@ await app.wait(7500);
 await app.waitFor("label:Accordion");
 }, 120000);
 "@
-    $steps | Set-Content results/navigation.test.ts
+    $steps | Set-Content examples/gallery/navigation.test.ts
     $round = 0
     foreach ($version in $order) {
         $round++
         $prefix = "$PWD/results/$case-$round-$version"
         $env:NSH_RUNTIME = "$PWD/results/$version"
         $env:GRAPH_LOG = "$prefix.stats"
-        ./results/nsh.exe test results/navigation.test.ts --target windows --trace *> "$prefix.log"
+        ./results/nsh.exe test examples/gallery/navigation.test.ts --target windows --trace *> "$prefix.log"
         if ($LASTEXITCODE) {
             Get-Content "$prefix.log" -Tail 20
             throw "$case $round failed"
@@ -62,3 +62,4 @@ await app.waitFor("label:Accordion");
     }
 }
 Get-Content results/samples.csv >> $env:GITHUB_STEP_SUMMARY
+
