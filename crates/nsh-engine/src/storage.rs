@@ -258,25 +258,48 @@ fn read_or_set_aside(path: &Path) -> Result<Loaded, (String, bool)> {
     }
 }
 
-/// Writes `entries` to `path` (to a temporary file, then renamed over it),
-/// returning its bytes.
-fn write(path: &Path, entries: &BTreeMap<String, String>) -> std::io::Result<u64> {
+/// Atomically replaces `path` with `bytes` via `temporary`, cleaning up
+/// `temporary` on failure before publication.
+fn write_atomic(path: &Path, temporary: &Path, bytes: &[u8]) -> std::io::Result<u64> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let temporary = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec(entries)?;
-    let mut file = std::fs::File::create(&temporary)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    std::fs::rename(&temporary, path)?;
+    let mut file = std::fs::File::create(temporary)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = written.and_then(|()| std::fs::rename(temporary, path)) {
+        let _ = std::fs::remove_file(temporary);
+        return Err(e);
+    }
     sync_dir(path)?;
     Ok(bytes.len() as u64)
 }
 
-/// Makes the entries of `path`'s directory (a file renamed or made there)
-/// last a power loss before what follows: the log is removed only after
-/// the file written from it is there. Windows has no such step.
+/// Writes `entries` to `path` (to a temporary file, then renamed over it),
+/// returning its bytes.
+fn write(path: &Path, entries: &BTreeMap<String, String>) -> std::io::Result<u64> {
+    let temporary = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec(entries)?;
+    write_atomic(path, &temporary, &bytes)
+}
+
+/// Atomically replaces `log` with a self-contained log (`["clear"]` followed
+/// by every entry in `entries`) so replaying it over either the old or the new
+/// snapshot yields `entries`, returning its bytes.
+fn write_log_snapshot(log: &Path, entries: &BTreeMap<String, String>) -> std::io::Result<u64> {
+    let temporary = log.with_extension("log.tmp");
+    let mut bytes = Vec::new();
+    encode(&StorageChange::Clear, &mut bytes);
+    for (key, value) in entries {
+        serde_json::to_writer(&mut bytes, &("set", key, value)).expect("strings serialize");
+        bytes.push(b'\n');
+    }
+    write_atomic(log, &temporary, &bytes)
+}
+
+/// Makes the entries of `path`'s directory (a file renamed, made, or removed
+/// there) last a power loss before what follows. Windows has no directory
+/// flush equivalent.
 fn sync_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     if let Some(dir) = path.parent() {
@@ -349,19 +372,23 @@ const LOG_MIN: u64 = 64 * 1024;
 /// the log removed) only once the log would grow past it, and past
 /// [`LOG_MIN`]. So a change costs about twice its own bytes, however much
 /// the other entries hold, where rewriting the file for each cost all of
-/// them. Replaying a log over the file written from it gives the same
-/// entries, so a crash between writing the file and removing the log loses
-/// nothing.
+/// them. Before rewriting the file, any existing log is updated to cover
+/// the same entries, so a crash or failed unlink before removing the log
+/// loses nothing.
 struct Journal {
     path: PathBuf,
     entries: BTreeMap<String, String>,
     file_len: u64,
+    /// Valid bytes to keep on the next append, zero when behind or compacted.
     log_len: u64,
     /// The log, once opened to append to.
     log: Option<std::fs::File>,
-    /// A write failed: the disk may hold less than the entries, or a part
-    /// of a change after the log's, so the file is rewritten next.
+    /// A write failed without a complete synced log covering `entries`: the
+    /// disk may lack changes or hold a partial line, so recovery rewrites the
+    /// file (replacing any stale log first).
     behind: bool,
+    /// Unlinking the compacted log failed, so `storage.log` still sits on disk.
+    log_pending_remove: bool,
 }
 
 impl Journal {
@@ -373,6 +400,7 @@ impl Journal {
             log_len: loaded.log_len,
             log: None,
             behind: false,
+            log_pending_remove: false,
         }
     }
 
@@ -386,15 +414,22 @@ impl Journal {
         if lines.is_empty() {
             return Ok(());
         }
-        if self.behind || self.log_len + lines.len() as u64 > self.file_len.max(LOG_MIN) {
+        if self.behind {
             return self.compact();
         }
-        let appended = self.append(&lines);
-        if appended.is_err() {
+        let compact = self.log_len + lines.len() as u64 > self.file_len.max(LOG_MIN);
+        if (!compact || self.log_len > 0 || self.log_pending_remove)
+            && let Err(e) = self.append(&lines)
+        {
             self.log = None;
+            self.log_len = 0;
             self.behind = true;
+            return Err(e);
         }
-        appended
+        if compact {
+            self.compact()?;
+        }
+        Ok(())
     }
 
     fn append(&mut self, lines: &[u8]) -> std::io::Result<()> {
@@ -421,27 +456,46 @@ impl Journal {
         log.write_all(lines)?;
         log.sync_data()?;
         self.log_len += lines.len() as u64;
+        self.log_pending_remove = false;
         Ok(())
     }
 
     /// Rewrites the file with the entries, and removes the log.
     fn compact(&mut self) -> std::io::Result<()> {
         self.log = None;
+        let log = log_path(&self.path);
+        if self.behind && log.try_exists()? {
+            self.log_len = write_log_snapshot(&log, &self.entries)?;
+            self.behind = false;
+            self.log_pending_remove = false;
+        }
         match write(&self.path, &self.entries) {
             Ok(len) => self.file_len = len,
             Err(e) => {
-                self.behind = true;
+                // Only mark behind when no synced log covers `self.entries`.
+                self.behind = self.log_len == 0;
                 return Err(e);
             }
         }
         self.behind = false;
-        // A log left behind holds only changes the file has: it is cut
-        // off before the next is appended, and replays to the same
-        // entries until then.
         self.log_len = 0;
+        self.remove_log()
+    }
+
+    fn remove_log(&mut self) -> std::io::Result<()> {
         match std::fs::remove_file(log_path(&self.path)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+            Ok(()) => {
+                self.log_pending_remove = false;
+                sync_dir(&self.path)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.log_pending_remove = false;
+                Ok(())
+            }
+            Err(e) => {
+                self.log_pending_remove = true;
+                Err(e)
+            }
         }
     }
 }
@@ -461,8 +515,12 @@ fn run_writer(mut journal: Journal, changes: Receiver<StorageChange>) {
             failed(e, &journal.path);
         }
     }
-    if (journal.log_len > 0 || journal.behind)
-        && let Err(e) = journal.compact()
+    if journal.log_len > 0 || journal.behind {
+        if let Err(e) = journal.compact() {
+            failed(e, &journal.path);
+        }
+    } else if journal.log_pending_remove
+        && let Err(e) = journal.remove_log()
     {
         failed(e, &journal.path);
     }
@@ -1002,15 +1060,25 @@ mod tests {
                 .is_err()
         );
         assert!(journal.behind);
+        // Retrying while `storage.log` is still obstructed fails cleanly
+        // without leaving `storage.log.tmp` or overwriting `storage.json`.
+        assert!(
+            journal
+                .commit([StorageChange::Set("c".into(), "3".into())])
+                .is_err()
+        );
+        assert!(journal.behind);
+        assert!(!dir.join("storage.log.tmp").exists());
+        assert!(!file.exists());
         std::fs::remove_dir(dir.join("storage.log")).unwrap();
         // The next change rewrites the file with every change so far.
         journal
-            .commit([StorageChange::Set("c".into(), "3".into())])
+            .commit([StorageChange::Set("d".into(), "4".into())])
             .unwrap();
         assert!(!journal.behind);
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
-            r#"{"a":"1","b":"2","c":"3"}"#
+            r#"{"a":"1","b":"2","c":"3","d":"4"}"#
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1062,6 +1130,123 @@ mod tests {
             serde_json::from_slice(&std::fs::read(dir.join("storage.json")).unwrap()).unwrap();
         assert_eq!(entries["i"], "49");
         assert_eq!(entries["big"].len(), 200 * 1024);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn compacting_after_a_failed_write_replaces_a_stale_log_first() {
+        let dir = scratch("behind-stale-log");
+        let file = dir.join("storage.json");
+        let log = dir.join("storage.log");
+        let json_tmp = dir.join("storage.json.tmp");
+        std::fs::write(&file, br#"{"seed":"1"}"#).unwrap();
+        std::fs::write(&log, "[\"clear\"]\n").unwrap();
+        let mut journal = Journal::new(file.clone(), &read(&file).unwrap());
+
+        // Block the append, then restore the stale clear before recovery.
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        let blocked = journal.commit([StorageChange::Set("draft".into(), "kept".into())]);
+        assert!(blocked.is_err() && journal.behind);
+        std::fs::remove_dir(&log).unwrap();
+        std::fs::write(&log, "[\"clear\"]\n").unwrap();
+
+        // Stop after the replacement log is published but before the JSON changes.
+        std::fs::create_dir(&json_tmp).unwrap();
+        assert!(journal.compact().is_err() && !journal.behind);
+        assert_eq!(
+            read(&file).unwrap().entries,
+            BTreeMap::from([("draft".to_owned(), "kept".to_owned())])
+        );
+        std::fs::remove_dir(&json_tmp).unwrap();
+        journal
+            .commit([StorageChange::Set("more".into(), "yes".into())])
+            .unwrap();
+        journal.compact().unwrap();
+        assert!(!log.exists());
+        assert_eq!(read(&file).unwrap().entries, journal.entries);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn compacting_updates_a_logged_set_and_remove_before_rewriting_the_file() {
+        let dir = scratch("compact-stale-set-remove");
+        let file = dir.join("storage.json");
+        let log = dir.join("storage.log");
+        let json_tmp = dir.join("storage.json.tmp");
+        std::fs::write(&file, br#"{"k":"init","keep":"yes"}"#).unwrap();
+        let mut journal = Journal::new(file.clone(), &read(&file).unwrap());
+        journal
+            .commit([
+                StorageChange::Set("k".into(), "old".into()),
+                StorageChange::Remove("keep".into()),
+            ])
+            .unwrap();
+
+        // Stop compaction after the append to test replay over both snapshots.
+        std::fs::create_dir(&json_tmp).unwrap();
+        let big = "x".repeat(70 * 1024);
+        assert!(
+            journal
+                .commit([
+                    StorageChange::Set("k".into(), big.clone()),
+                    StorageChange::Set("keep".into(), "restored".into()),
+                ])
+                .is_err()
+        );
+        assert!(!journal.behind);
+        assert!(journal.log_len > LOG_MIN);
+        let expected = BTreeMap::from([
+            ("k".to_owned(), big),
+            ("keep".to_owned(), "restored".to_owned()),
+        ]);
+        assert_eq!(read(&file).unwrap().entries, expected);
+        std::fs::remove_dir(&json_tmp).unwrap();
+        write(&file, &expected).unwrap();
+        assert!(log.exists());
+        assert_eq!(read(&file).unwrap().entries, expected);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn compacting_with_a_locked_log_never_replays_a_stale_clear() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = scratch("locked-log-compact");
+        let file = dir.join("storage.json");
+        let log = dir.join("storage.log");
+        std::fs::write(&file, br#"{"seed":"1"}"#).unwrap();
+        let mut journal = Journal::new(file.clone(), &read(&file).unwrap());
+        journal.commit([StorageChange::Clear]).unwrap();
+
+        // Share reads and writes but deny deletion and replacement.
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x01 | 0x02)
+            .open(&log)
+            .unwrap();
+
+        // Each overwrite exceeds the previous snapshot and fails at unlink.
+        let mut expected = BTreeMap::new();
+        for draft in ["x".repeat(70 * 1024), "y".repeat(75 * 1024)] {
+            let result = journal.commit([StorageChange::Set("draft".into(), draft.clone())]);
+            assert!(result.is_err() && !journal.behind && journal.log_pending_remove);
+            assert_eq!(journal.log_len, 0);
+            expected = BTreeMap::from([("draft".to_owned(), draft)]);
+            assert_eq!(
+                std::fs::read(&file).unwrap(),
+                serde_json::to_vec(&expected).unwrap()
+            );
+            assert_eq!(read(&file).unwrap().entries, expected);
+        }
+
+        drop(hold);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        drop(tx);
+        run_writer(journal, rx);
+        assert!(!log.exists());
+        assert_eq!(read(&file).unwrap().entries, expected);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
